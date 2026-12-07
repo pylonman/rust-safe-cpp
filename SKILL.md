@@ -125,8 +125,10 @@ The gate enforces:
 
 1. **Strict Compiler Build (ASan + UBSan)** with strict `ASAN_OPTIONS` and
    `UBSAN_OPTIONS`.
-2. **Static Analysis**: `clang-tidy` (zero warnings) and `cppcheck` (zero errors)
-   against `build-san/compile_commands.json`.
+2. **Static Analysis**: `clang-tidy` (zero warnings) and `cppcheck` (zero findings)
+   over the `src/` and `include/` translation units in
+   `build-san/compile_commands.json`. Project-wide cppcheck style suppressions go in
+   `.cppcheck-suppressions`.
 3. **Concurrency Check (`--tsan`)**: Separate ThreadSanitizer build & test pass.
 4. **Forbidden-Token Audit**: Zero occurrences of `new`, `delete`, `malloc`,
    `calloc`, `realloc`, `free`, `throw`, or `reinterpret_cast` outside isolated

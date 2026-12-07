@@ -212,7 +212,10 @@ Checks: >-
   -readability-magic-numbers,
   -readability-identifier-length
 WarningsAsErrors: '*'
-HeaderFilterRegex: '^(include|src)/.*'
+# Header paths reach clang-tidy as Meson's include paths give them ("../src/x.hpp" or
+# absolute), so match the directory anywhere in the path, and leave out wrapped subprojects.
+HeaderFilterRegex: '(^|/)(include|src)/'
+ExcludeHeaderFilterRegex: '(^|/)subprojects/'
 CheckOptions:
   - key: bugprone-use-after-move.InvalidationFunctions
     value: ''
@@ -231,11 +234,16 @@ Because Meson generates GCC-specific flags (`-Wduplicated-cond`,
 about unknown GCC warning flags unless instructed to ignore them:
 
 ```bash
-run-clang-tidy -p build-san \
-  -extra-arg=-Wno-unknown-warning-option \
-  -extra-arg=-Wno-ignored-optimization-argument \
-  '^(src|include)/'
+clang-tidy -p build-san --warnings-as-errors='*' \
+  --extra-arg=-Wno-unknown-warning-option \
+  --extra-arg=-Wno-ignored-optimization-argument \
+  src/*.cpp
 ```
+
+Meson records source paths relative to the build directory (`../src/x.cpp`), so
+a `run-clang-tidy` file regex such as `'^(src|include)/'` matches nothing, and
+it then reports success having checked no files. `scripts/verify.sh` takes the
+file list from the database itself and fails when it is empty.
 
 If `clang-tidy` fails to parse GCC's `-std=c++26` flag on an older LLVM
 toolchain, pass `-extra-arg=-std=c++2c` or keep `clang-tidy` updated to match
@@ -254,8 +262,16 @@ cppcheck \
   --suppress=missingIncludeSystem \
   --error-exitcode=1 \
   --check-level=exhaustive \
-  -i build-san
+  -i build-san \
+  --file-filter='src/*' --file-filter='include/*' \
+  --suppressions-list=.cppcheck-suppressions
 ```
+
+`--error-exitcode=1` makes every finding fail, style advice included. A project
+that deliberately declines a whole class of advice (for example
+`useStlAlgorithm`, preferring plain loops) lists those IDs, one per line, in
+`.cppcheck-suppressions` at its root; `verify.sh` uses that file when it exists.
+Keep it to style IDs, never warnings about real defects.
 
 If an FFI boundary legitimately requires a suppressed analyzer finding, use a
 narrow, line-scoped suppression (`// NOLINTNEXTLINE(<exact-check>)` or

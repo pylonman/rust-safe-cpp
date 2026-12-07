@@ -44,4 +44,8 @@ bash ~/.claude/skills/rust-safe-cpp/scripts/verify.sh --tsan     # also ThreadSa
 bash ~/.claude/skills/rust-safe-cpp/scripts/verify.sh --help     # the options
 ```
 
-It needs GCC, Meson, Ninja, clang-tidy and cppcheck.
+It checks the code under `src/` and `include/`. cppcheck fails on every finding, style advice
+included; a project that deliberately declines some advice lists those IDs, one per line, in a
+`.cppcheck-suppressions` file at its root.
+
+It needs GCC, Meson, Ninja, Python 3 (which Meson needs anyway), clang-tidy and cppcheck.

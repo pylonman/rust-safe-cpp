@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verification & safety audit gate for rust-safe-cpp projects.
 # Usage: bash verify.sh [--project DIR] [--tsan] [--skip-tidy] [--skip-cppcheck] [--skip-audit]
+# Checks the code under src/ and include/; cppcheck also reads .cppcheck-suppressions if present.
 
 set -euo pipefail
 
@@ -34,7 +35,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,4p' "$0"
+      sed -n '2,5p' "$0"
       exit 0
       ;;
     *)
@@ -74,24 +75,36 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
 meson test -C build-san --print-errorlogs
 
 if [[ "$SKIP_TIDY" -eq 0 ]]; then
-  echo "==> [2/4] clang-tidy static analysis"
-  if command -v run-clang-tidy >/dev/null 2>&1; then
-    run-clang-tidy -p build-san \
-      -extra-arg=-Wno-unknown-warning-option \
-      -extra-arg=-Wno-ignored-optimization-argument \
-      '^(src|include)/'
-  elif command -v clang-tidy >/dev/null 2>&1; then
-    mapfile -t cpp_files < <(find src -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) 2>/dev/null || true)
-    if [[ ${#cpp_files[@]} -gt 0 ]]; then
-      clang-tidy -p build-san \
-        --extra-arg=-Wno-unknown-warning-option \
-        --extra-arg=-Wno-ignored-optimization-argument \
-        "${cpp_files[@]}"
-    fi
-  else
+  echo "==> [2/4] clang-tidy static analysis (warnings are errors)"
+  if ! command -v clang-tidy >/dev/null 2>&1; then
     echo "ERROR: clang-tidy not found (pass --skip-tidy to bypass)" >&2
     exit 1
   fi
+  # The translation units under the source directories, from the compilation database. Meson
+  # records them relative to the build directory ("../src/x.cpp"), so they are resolved first;
+  # files for other platforms aren't in the database and are left out.
+  mapfile -t tidy_files < <(python3 - build-san/compile_commands.json "${SRC_DIRS[@]}" <<'PY'
+import json, os, sys
+db, dirs = sys.argv[1], sys.argv[2:]
+roots = [os.path.join(os.path.realpath(d), "") for d in dirs]
+seen = set()
+for entry in json.load(open(db)):
+    path = os.path.realpath(os.path.join(entry["directory"], entry["file"]))
+    if path not in seen and any(path.startswith(r) for r in roots):
+        seen.add(path)
+        print(path)
+PY
+  )
+  if [[ ${#tidy_files[@]} -eq 0 ]]; then
+    echo "ERROR: no source files of ${SRC_DIRS[*]} in build-san/compile_commands.json" >&2
+    exit 1
+  fi
+  echo "    ${#tidy_files[@]} files"
+  # One clang-tidy per file, in parallel; xargs fails if any of them does.
+  printf '%s\0' "${tidy_files[@]}" | xargs -0 -n 1 -P "$(nproc 2>/dev/null || echo 4)" \
+    clang-tidy -p build-san --quiet --warnings-as-errors='*' \
+      --extra-arg=-Wno-unknown-warning-option \
+      --extra-arg=-Wno-ignored-optimization-argument
 else
   echo "==> [2/4] Skipping clang-tidy (--skip-tidy)"
 fi
@@ -99,6 +112,15 @@ fi
 if [[ "$SKIP_CPPCHECK" -eq 0 ]]; then
   echo "==> [3/4] cppcheck static analysis"
   if command -v cppcheck >/dev/null 2>&1; then
+    # Only the source directories (as for clang-tidy), and the project's own suppressions, one
+    # per line in .cppcheck-suppressions (such as style advice it deliberately doesn't take).
+    cppcheck_args=()
+    for d in "${SRC_DIRS[@]}"; do
+      [[ -d "$d" ]] && cppcheck_args+=("--file-filter=$d/*")
+    done
+    if [[ -f ".cppcheck-suppressions" ]]; then
+      cppcheck_args+=("--suppressions-list=.cppcheck-suppressions")
+    fi
     cppcheck \
       --project=build-san/compile_commands.json \
       --enable=warning,style,performance,portability \
@@ -107,7 +129,9 @@ if [[ "$SKIP_CPPCHECK" -eq 0 ]]; then
       --suppress=missingIncludeSystem \
       --error-exitcode=1 \
       --check-level=exhaustive \
-      -i build-san
+      --quiet \
+      -i build-san \
+      "${cppcheck_args[@]}"
   else
     echo "ERROR: cppcheck not found (pass --skip-cppcheck to bypass)" >&2
     exit 1
