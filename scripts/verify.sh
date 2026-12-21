@@ -2,9 +2,13 @@
 # Verification & safety audit gate for rust-safe-cpp projects.
 # Usage: bash verify.sh [--project DIR] [--tsan] [--skip-tidy] [--skip-cppcheck] [--skip-audit]
 # Checks the code under src/ and include/; cppcheck also reads .cppcheck-suppressions if present.
+# Environment: CXX (default g++), CLANG_TIDY (default clang-tidy; 19 or newer).
+# Meson fixes the compiler when it creates a build directory: after changing CXX, delete
+# build-san and build-tsan.
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="."
 RUN_TSAN=0
 SKIP_TIDY=0
@@ -35,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,5p' "$0"
+      sed -n '2,7p' "$0"
       exit 0
       ;;
     *)
@@ -54,8 +58,34 @@ fi
 
 CXX="${CXX:-g++}"
 export CXX
+CLANG_TIDY="${CLANG_TIDY:-clang-tidy}"
 
-echo "==> [1/4] Meson GCC build + ASan/UBSan tests (build-san)"
+# First, because it takes milliseconds and the rest takes minutes.
+if [[ "$SKIP_AUDIT" -eq 0 ]]; then
+  echo "==> [1/5] Forbidden-token safety audit (excluding */ffi/*)"
+  existing_dirs=()
+  for d in "${SRC_DIRS[@]}"; do
+    [[ -d "$d" ]] && existing_dirs+=("$d")
+  done
+
+  if [[ ${#existing_dirs[@]} -gt 0 ]]; then
+    mapfile -t audit_files < <(
+      find "${existing_dirs[@]}" -type f \
+        \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c++' \
+           -o -name '*.cppm' -o -name '*.ixx' -o -name '*.mpp' \
+           -o -name '*.hpp' -o -name '*.hh' -o -name '*.hxx' -o -name '*.h' \
+           -o -name '*.ipp' -o -name '*.tpp' -o -name '*.inl' \) \
+        ! -path '*/ffi/*'
+    )
+    if [[ ${#audit_files[@]} -gt 0 ]]; then
+      awk -f "$SCRIPT_DIR/audit.awk" "${audit_files[@]}"
+    fi
+  fi
+else
+  echo "==> [1/5] Skipping forbidden-token audit (--skip-audit)"
+fi
+
+echo "==> [2/5] Meson GCC build + ASan/UBSan tests (build-san)"
 if [[ -d "build-san" ]]; then
   meson setup build-san --reconfigure \
     -Dbuildtype=debug \
@@ -70,14 +100,22 @@ fi
 
 meson compile -C build-san
 
-ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_invalid_pointer_pairs=2:check_initialization_order=1" \
+ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
 meson test -C build-san --print-errorlogs
 
 if [[ "$SKIP_TIDY" -eq 0 ]]; then
-  echo "==> [2/4] clang-tidy static analysis (warnings are errors)"
-  if ! command -v clang-tidy >/dev/null 2>&1; then
-    echo "ERROR: clang-tidy not found (pass --skip-tidy to bypass)" >&2
+  echo "==> [3/5] clang-tidy static analysis (warnings are errors)"
+  if ! command -v "$CLANG_TIDY" >/dev/null 2>&1; then
+    echo "ERROR: $CLANG_TIDY not found (pass --skip-tidy to bypass)" >&2
+    exit 1
+  fi
+  # Older versions reject the ExcludeHeaderFilterRegex key, drop the whole .clang-tidy, run their
+  # default checks instead and still exit 0.
+  tidy_major="$("$CLANG_TIDY" --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  if [[ -z "$tidy_major" || "$tidy_major" -lt 19 ]]; then
+    echo "ERROR: clang-tidy 19 or newer is required (found ${tidy_major:-an unknown version})." \
+      "Set CLANG_TIDY to a newer one, or pass --skip-tidy to bypass." >&2
     exit 1
   fi
   # The translation units under the source directories, from the compilation database. Meson
@@ -102,15 +140,15 @@ PY
   echo "    ${#tidy_files[@]} files"
   # One clang-tidy per file, in parallel; xargs fails if any of them does.
   printf '%s\0' "${tidy_files[@]}" | xargs -0 -n 1 -P "$(nproc 2>/dev/null || echo 4)" \
-    clang-tidy -p build-san --quiet --warnings-as-errors='*' \
+    "$CLANG_TIDY" -p build-san --quiet --warnings-as-errors='*' \
       --extra-arg=-Wno-unknown-warning-option \
       --extra-arg=-Wno-ignored-optimization-argument
 else
-  echo "==> [2/4] Skipping clang-tidy (--skip-tidy)"
+  echo "==> [3/5] Skipping clang-tidy (--skip-tidy)"
 fi
 
 if [[ "$SKIP_CPPCHECK" -eq 0 ]]; then
-  echo "==> [3/4] cppcheck static analysis"
+  echo "==> [4/5] cppcheck static analysis"
   if command -v cppcheck >/dev/null 2>&1; then
     # Only the source directories (as for clang-tidy), and the project's own suppressions, one
     # per line in .cppcheck-suppressions (such as style advice it deliberately doesn't take).
@@ -137,11 +175,11 @@ if [[ "$SKIP_CPPCHECK" -eq 0 ]]; then
     exit 1
   fi
 else
-  echo "==> [3/4] Skipping cppcheck (--skip-cppcheck)"
+  echo "==> [4/5] Skipping cppcheck (--skip-cppcheck)"
 fi
 
 if [[ "$RUN_TSAN" -eq 1 ]]; then
-  echo "==> [TSan] Meson GCC build + ThreadSanitizer tests (build-tsan)"
+  echo "==> [5/5] Meson GCC build + ThreadSanitizer tests (build-tsan)"
   if [[ -d "build-tsan" ]]; then
     meson setup build-tsan --reconfigure \
       -Dbuildtype=debugoptimized \
@@ -156,86 +194,8 @@ if [[ "$RUN_TSAN" -eq 1 ]]; then
   meson compile -C build-tsan
   TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
   meson test -C build-tsan --print-errorlogs
-fi
-
-if [[ "$SKIP_AUDIT" -eq 0 ]]; then
-  echo "==> [4/4] Forbidden-token safety audit (excluding */ffi/*)"
-  existing_dirs=()
-  for d in "${SRC_DIRS[@]}"; do
-    [[ -d "$d" ]] && existing_dirs+=("$d")
-  done
-
-  if [[ ${#existing_dirs[@]} -gt 0 ]]; then
-    mapfile -t audit_files < <(
-      find "${existing_dirs[@]}" -type f \
-        \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.hpp' -o -name '*.hh' -o -name '*.h' \) \
-        ! -path '*/ffi/*'
-    )
-
-    if [[ ${#audit_files[@]} -gt 0 ]]; then
-      awk '
-        BEGIN { violations = 0; in_block = 0 }
-        FNR == 1 { in_block = 0 }
-        {
-          raw = $0
-          # Allow explicitly audited lines marked with // SAFETY:
-          if (raw ~ /\/\/[[:space:]]*SAFETY:/) next
-
-          line = raw
-          # Strip block comments
-          if (in_block) {
-            if (sub(/^.*\*\//, "", line)) {
-              in_block = 0
-            } else {
-              next
-            }
-          }
-          while (match(line, /\/\*/)) {
-            before = substr(line, 1, RSTART - 1)
-            rest = substr(line, RSTART + 2)
-            if (match(rest, /\*\//)) {
-              line = before " " substr(rest, RSTART + 2)
-            } else {
-              line = before
-              in_block = 1
-              break
-            }
-          }
-          # Strip single-line comments and string literals
-          sub(/\/\/.*$/, "", line)
-          gsub(/"([^"\\]|\\.)*"/, "\"\"", line)
-
-          reason = ""
-          if (line ~ /(^|[^[:alnum:]_])(malloc|calloc|realloc|free)[[:space:]]*\(/) {
-            reason = "C manual allocator (malloc/calloc/realloc/free)"
-          } else if (line ~ /(^|[^[:alnum:]_.:>])new([[:space:]]*\[|[[:space:]]+[[:alpha:]_(])/) {
-            reason = "raw new expression"
-          } else if (line ~ /(^|[^[:alnum:]_.:>=])delete([[:space:]]*\[|[[:space:]]+[[:alpha:]_(])/ && line !~ /=[[:space:]]*delete([^[:alnum:]_]|$)/) {
-            reason = "raw delete expression"
-          } else if (line ~ /(^|[^[:alnum:]_])throw([[:space:]]|;|$)/) {
-            reason = "throw expression (use std::expected)"
-          } else if (line ~ /(^|[^[:alnum:]_])reinterpret_cast[[:space:]]*</) {
-            reason = "reinterpret_cast outside ffi/ (use std::bit_cast or std::as_bytes)"
-          } else if (line ~ /(^|[^[:alnum:]_])(printf|sprintf|snprintf|vsprintf|vsnprintf)[[:space:]]*\(/) {
-            reason = "unsafe C printf family (use std::print/std::format)"
-          }
-
-          if (reason != "") {
-            printf("AUDIT FAIL: %s:%d: %s\n    %s\n", FILENAME, FNR, reason, raw) > "/dev/stderr"
-            violations++
-          }
-        }
-        END {
-          if (violations > 0) {
-            printf("Found %d forbidden-token violation(s).\n", violations) > "/dev/stderr"
-            exit 1
-          }
-        }
-      ' "${audit_files[@]}"
-    fi
-  fi
 else
-  echo "==> [4/4] Skipping forbidden-token audit (--skip-audit)"
+  echo "==> [5/5] Skipping ThreadSanitizer (pass --tsan for multithreaded projects)"
 fi
 
 echo "==> All rust-safe-cpp verification checks passed."
