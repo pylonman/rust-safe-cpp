@@ -3,6 +3,11 @@
 Use GCC with C++26, Meson + Ninja, runtime sanitizers, libstdc++ assertions,
 and automated static analysis (`clang-tidy`, `cppcheck`) as mandatory gates.
 
+Minimum versions: **GCC 14** (Meson rejects `cpp_std=c++26` with older ones),
+**Meson 1.3**, **clang-tidy 19** (see [section 4](#4-clang-tidy-configuration-clang-tidy)),
+and a `cppcheck` that accepts `--std=c++26` (2.13 does). clang-tidy parses GCC's
+standard library headers, so keep it about as recent as the GCC.
+
 ## 1. Strict GCC Compiler Flags
 
 Apply the full baseline warning set to every project target (keep third-party
@@ -12,8 +17,8 @@ warnings never get downgraded for project code):
 ```text
 -Wall -Wextra -Wpedantic -Werror
 -Wconversion -Wsign-conversion -Wdouble-promotion
--Wnon-virtual-dtor -Woverloaded-virtual -Wshadow
--Wold-style-cast -Wcast-align -Wunused -Wformat=2
+-Wnon-virtual-dtor -Woverloaded-virtual -Wsuggest-override -Wshadow
+-Wold-style-cast -Wcast-align -Wcast-qual -Wunused -Wformat=2
 -Wnull-dereference -Wmisleading-indentation
 -Wduplicated-cond -Wduplicated-branches -Wlogical-op -Wuseless-cast
 ```
@@ -30,20 +35,27 @@ Add these GCC flags alongside the baseline:
   enumerator explicitly (even if a `default:` branch exists), replicating Rust's
   exhaustive `match`.
 - `-ftrivial-auto-var-init=pattern` (debug) / `-ftrivial-auto-var-init=zero`
-  (release) — Deterministically initializes automatic stack variables so
-  accidental uninitialized reads trap in debug and never leak stack memory in
-  release.
+  (release) — Fills automatic stack variables deterministically: in debug, an
+  uninitialized value is recognizable garbage; in release it never leaks old
+  stack contents. Neither makes the read trap, so initializing at the
+  declaration remains the real defence. (C++26 makes such a read "erroneous
+  behavior" rather than undefined behavior.)
 - `-Wdangling-pointer=2` — Stricter compile-time detection of pointers/views
   escaping local lifetimes.
 - `-fstack-protector-strong` — Stack canary protection against buffer overflows.
 - `-D_FORTIFY_SOURCE=3` — Compile-time and runtime buffer-size checks for C
-  library calls (enable only when optimization is `-O2` or higher).
+  library calls (enable only when optimization is `-O2` or higher, and not in
+  sanitizer builds).
 - `-fanalyzer` — GCC's interprocedural static analyzer (catches UAF, double
   free, null deref). Run in a dedicated analysis build directory because it
   increases compile time.
 
-> **GCC C++26 Standard Flag**: Use `cpp_std=c++26` in Meson (or fallback to
-> `c++2c` only if the installed GCC predates the `c++26` alias).
+Two flags to leave out of this set:
+
+- `-fhardened` warns, and so fails under `-Werror`, wherever `_FORTIFY_SOURCE` is
+  also set explicitly, as it is here and by some distributions' GCC.
+- `-Wzero-as-null-pointer-constant` rejects valid `(a <=> b) < 0` code on GCC 14;
+  clang-tidy's `modernize-use-nullptr` covers the same mistake.
 
 ## 2. Meson (`meson.build`) Template
 
@@ -58,30 +70,25 @@ project(
   meson_version: '>=1.3.0',
   default_options: [
     'cpp_std=c++26',
-    'warning_level=3',
+    'warning_level=3',  # -Wall -Wextra -Wpedantic
     'werror=true',
     'buildtype=debugoptimized',
   ],
 )
 
 cpp = meson.get_compiler('cpp')
-if cpp.get_id() != 'gcc'
-  warning('This project is tuned for GCC; verify compiler-specific warning flags.')
-endif
 
 strict_gcc_flags = [
-  '-Wall',
-  '-Wextra',
-  '-Wpedantic',
-  '-Werror',
   '-Wconversion',
   '-Wsign-conversion',
   '-Wdouble-promotion',
   '-Wnon-virtual-dtor',
   '-Woverloaded-virtual',
+  '-Wsuggest-override',
   '-Wshadow',
   '-Wold-style-cast',
   '-Wcast-align',
+  '-Wcast-qual',
   '-Wunused',
   '-Wformat=2',
   '-Wnull-dereference',
@@ -102,10 +109,24 @@ else
   strict_gcc_flags += ['-ftrivial-auto-var-init=zero']
 endif
 
-# Filter only flags supported by the active compiler (keeps GCC full set intact)
-project_cpp_args = cpp.get_supported_arguments(strict_gcc_flags)
+if cpp.get_id() == 'gcc'
+  # Fail on a flag GCC doesn't know, so that a typo can't silently disable a check.
+  foreach flag : strict_gcc_flags
+    if not cpp.has_argument(flag)
+      error('GCC does not accept @0@: misspelled, or GCC is too old'.format(flag))
+    endif
+  endforeach
+  project_cpp_args = strict_gcc_flags
+else
+  warning('This project is tuned for GCC; unsupported flags are left out.')
+  project_cpp_args = cpp.get_supported_arguments(strict_gcc_flags)
+endif
 
-if get_option('optimization') in ['2', '3', 's']
+# FORTIFY needs optimization, and hides errors from the sanitizers. Some distributions'
+# GCC turns it on by default, so it is undefined first in either case.
+if get_option('b_sanitize') != 'none'
+  project_cpp_args += ['-U_FORTIFY_SOURCE']
+elif get_option('optimization') in ['2', '3', 's']
   project_cpp_args += ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3']
 endif
 
@@ -146,7 +167,7 @@ CXX=g++ meson setup build-san \
 
 meson compile -C build-san
 
-ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_invalid_pointer_pairs=2:check_initialization_order=1" \
+ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
 meson test -C build-san --print-errorlogs
 ```
@@ -216,16 +237,15 @@ WarningsAsErrors: '*'
 # absolute), so match the directory anywhere in the path, and leave out wrapped subprojects.
 HeaderFilterRegex: '(^|/)(include|src)/'
 ExcludeHeaderFilterRegex: '(^|/)subprojects/'
-CheckOptions:
-  - key: bugprone-use-after-move.InvalidationFunctions
-    value: ''
-  - key: cppcoreguidelines-owning-memory.LegacyResourceProducers
-    value: '::malloc;::calloc;::realloc;::fopen'
-  - key: cppcoreguidelines-owning-memory.LegacyResourceConsumers
-    value: '::free;::fclose'
-  - key: modernize-use-nodiscard.ReplacementString
-    value: '[[nodiscard]]'
 ```
+
+**clang-tidy 19 or newer is required.** Older versions don't know
+`ExcludeHeaderFilterRegex`. They drop the whole file, run their default checks
+instead (about a third as many), and still exit 0. `verify.sh` checks the version.
+
+Setting `cppcoreguidelines-owning-memory.LegacyResourceProducers` or
+`LegacyResourceConsumers` replaces the default list rather than adding to it, so
+copy the defaults (`clang-tidy --dump-config`) into any extended list.
 
 ### Running `clang-tidy` with a GCC `compile_commands.json`
 
@@ -244,10 +264,6 @@ Meson records source paths relative to the build directory (`../src/x.cpp`), so
 a `run-clang-tidy` file regex such as `'^(src|include)/'` matches nothing, and
 it then reports success having checked no files. `scripts/verify.sh` takes the
 file list from the database itself and fails when it is empty.
-
-If `clang-tidy` fails to parse GCC's `-std=c++26` flag on an older LLVM
-toolchain, pass `-extra-arg=-std=c++2c` or keep `clang-tidy` updated to match
-your GCC version.
 
 ## 5. Cppcheck Configuration
 

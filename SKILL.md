@@ -15,6 +15,15 @@ enforce single ownership and explicit lifetimes, eliminate raw memory
 management, handle errors via values, and rely on compiler/sanitizer/analyzer
 enforcement rather than human vigilance.
 
+## Scope
+
+- **New projects**, or when the user asks for it: apply everything below,
+  including the GCC, Meson, and C++26 toolchain.
+- **Existing projects**: don't change the build system, compiler, or language
+  standard unless asked. Apply the ownership, lifetime, error-handling, and type
+  rules within the project's standard and conventions, and run the parts of the
+  verification gate that its tooling supports. Say which parts you couldn't run.
+
 ## Quick Reference: Rust to C++26 Mapping
 
 | Rust Concept | C++26 Equivalent | Avoid |
@@ -29,7 +38,7 @@ enforcement rather than human vigilance.
 | `Option<T>` / `Option<&T>` | `std::optional<T>` / `std::optional<T&>` (C++26) | Nullable `T*`, sentinel values |
 | `Result<T, E>` | `std::expected<T, E>` + `[[nodiscard]]` | Throwing exceptions, out-params |
 | `enum` + `match` | `std::variant<...>` + `std::visit` (`overloaded`), or `enum class` + `-Wswitch-enum` | Untagged `union`, RTTI downcasts, catch-all `default:` |
-| `saturating_*` / checked int | C++26 `std::add_sat` / `std::saturate_cast`, `std::cmp_less`, `std::in_range` | Raw narrowing casts, unchecked signed overflow |
+| `saturating_*` / checked int | C++26 `std::saturating_add` / `std::saturating_cast`, `std::cmp_less`, `std::in_range` | Raw narrowing casts, unchecked signed overflow |
 | `println!` / `format!` | `std::print`, `std::println`, `std::format` (`<print>`, `<format>`) | `printf`/`sprintf`, stateful `<iostream>` |
 | Byte reinterpretation | `std::bit_cast`, `std::as_bytes`, `std::as_writable_bytes` | `reinterpret_cast`, `union` type-punning |
 | Traits | C++20/26 `concepts` + templates | Deep inheritance hierarchies |
@@ -38,7 +47,7 @@ enforcement rather than human vigilance.
 
 ## Non-Negotiable Coding Rules
 
-1. **Toolchain & Standard**: Target **C++26** (`-std=c++26`) with **GCC** and
+1. **Toolchain & Standard** (see [Scope](#scope) for existing projects): Target **C++26** (`-std=c++26`) with **GCC** and
    **Meson/Ninja**. Treat all strict warnings as errors (`-Werror`), including
    `-Wswitch-enum` (exhaustive enum matching), `-ftrivial-auto-var-init=zero`
    (or `=pattern` in debug), and `-D_GLIBCXX_ASSERTIONS` (runtime bounds and
@@ -54,12 +63,15 @@ enforcement rather than human vigilance.
    special member functions inside tiny, dedicated resource-handle classes
    (prefer move-only handles: `= delete` copy operations).
 4. **Immutability, Initialization & Compile-Time First**: Default to `const` on
-   local variables, parameters, and member functions. Always initialize
+   local variables, reference parameters, and member functions, but not on
+   by-value sink parameters or locals that are later moved from or returned
+   (moving from a `const` object silently copies it). Always initialize
    variables (`T x{};`). Mark pure computations `constexpr` or `consteval`.
    Make single-argument constructors `explicit`.
 5. **Safe Arithmetic, Formatting & Binary Parsing**:
-   - Use C++26 saturation ops (`std::add_sat`, `std::sub_sat`, `std::mul_sat`,
-     `std::saturate_cast`) and safe comparisons (`std::cmp_less`, `std::in_range`)
+   - Use C++26 saturation ops (`std::saturating_add`, `std::saturating_sub`,
+     `std::saturating_mul`, `std::saturating_cast`; named `std::add_sat` and so on
+     in older libraries) and safe comparisons (`std::cmp_less`, `std::in_range`)
      when operating on sizes or untrusted integers.
    - Use `<print>` / `<format>` (`std::print`, `std::println`, `std::format`)
      instead of `printf`/`sprintf`/`snprintf` or stateful `<iostream>`.
@@ -67,14 +79,17 @@ enforcement rather than human vigilance.
      binary serialization — never `reinterpret_cast` or `union` type-punning.
 6. **No Null, Soft Ban on Exceptions**:
    - Represent absence with `std::optional<T>` (never `nullptr`).
-   - Do not `throw` in project code; mark functions `noexcept` wherever they do
-     not propagate exceptions.
+   - Do not `throw` in project code. Mark a function `noexcept` only when nothing
+     in it can throw, allocation included: an exception that reaches a `noexcept`
+     boundary terminates the program. Running out of memory is treated as fatal,
+     not as a recoverable `Error`.
    - Keep standard library compatibility (do **not** force `-fno-exceptions`
      unless the project explicitly opts in). Catch and convert third-party or
      STL exceptions to `std::expected` at module boundaries.
 7. **Result-Pattern Construction**: Never construct half-valid "zombie" objects
    or throw from constructors. Make constructors private (or passkey-gated) and
-   expose `[[nodiscard]] static auto create(...) noexcept -> std::expected<T, Error>`.
+   expose `[[nodiscard]] static auto create(...) -> std::expected<T, Error>`,
+   `noexcept` only if it doesn't allocate.
    See [C++26 Safe Patterns](./references/patterns-cpp26.md).
 8. **Safe Containers, Views & Lifetimes**:
    - Store contiguous data in `std::array`, `std::vector`, or C++26
@@ -92,6 +107,8 @@ enforcement rather than human vigilance.
 9. **Composition Over Inheritance**:
    - Prefer value composition, `std::variant` + exhaustive `std::visit`, and
      exhaustive `enum class` `switch` (no catch-all `default:`) for closed sets.
+     End such a `switch` with `std::abort()`, never `std::unreachable()`, and
+     convert untrusted integers to enums only through a checked function.
    - Prefer `concepts` for static polymorphism.
    - When runtime open polymorphism is truly required, keep hierarchies flat
      (1-level pure-virtual interface with `virtual ~Interface() = default;` and
@@ -121,25 +138,31 @@ bash <skill-dir>/scripts/verify.sh
 
 (Pass `--tsan` for multithreaded projects to also run the ThreadSanitizer build.)
 See [scripts/verify.sh](./scripts/verify.sh) for flags and environment overrides.
-The gate enforces:
+It needs GCC 14, Meson 1.3, and clang-tidy 19 or newer. The gate enforces:
 
-1. **Strict Compiler Build (ASan + UBSan)** with strict `ASAN_OPTIONS` and
+1. **Forbidden-Token Audit**: Zero occurrences of `new`, `delete`, `malloc`,
+   `calloc`, `realloc`, `aligned_alloc`, `free`, `throw`, `reinterpret_cast`, or
+   the `printf` family outside isolated `ffi/` boundary code. A line with a
+   `// SAFETY: <reason>` comment is exempt; use that only when the user agrees the
+   code can't live in `ffi/`. This is a fast, line-based backstop for clang-tidy,
+   which checks the parsed code.
+2. **Strict Compiler Build (ASan + UBSan)** with strict `ASAN_OPTIONS` and
    `UBSAN_OPTIONS`.
-2. **Static Analysis**: `clang-tidy` (zero warnings) and `cppcheck` (zero findings)
+3. **Static Analysis**: `clang-tidy` (zero warnings) and `cppcheck` (zero findings)
    over the `src/` and `include/` translation units in
    `build-san/compile_commands.json`. Project-wide cppcheck style suppressions go in
    `.cppcheck-suppressions`.
-3. **Concurrency Check (`--tsan`)**: Separate ThreadSanitizer build & test pass.
-4. **Forbidden-Token Audit**: Zero occurrences of `new`, `delete`, `malloc`,
-   `calloc`, `realloc`, `free`, `throw`, or `reinterpret_cast` outside isolated
-   `ffi/` boundary code.
-5. **Fuzzing (Parsers & FFI)**: Any parser, deserializer, or C FFI boundary
-   should also have a fuzz harness run under ASan+UBSan. See
-   [Toolchain & Meson Setup](./references/toolchain-meson.md#6-fuzzing-parsers--ffi-boundaries).
+4. **Concurrency Check (`--tsan`)**: Separate ThreadSanitizer build & test pass.
+
+Separately from the gate:
+
+- **Fuzzing (Parsers & FFI)**: Any parser, deserializer, or C FFI boundary
+  should also have a fuzz harness run under ASan+UBSan. See
+  [Toolchain & Meson Setup](./references/toolchain-meson.md#6-fuzzing-parsers--ffi-boundaries).
 
 ## Scripts & References
 
-- [Verification & Audit Script](./scripts/verify.sh)
+- [Verification Script](./scripts/verify.sh) and its [Forbidden-Token Audit](./scripts/audit.awk)
 - [Toolchain, Meson, GCC Flags & Static Analysis](./references/toolchain-meson.md)
 - [C++26 Safe Idioms, Ownership & Lifetime Patterns](./references/patterns-cpp26.md)
 - [Safe C/C++ Library FFI Wrappers](./references/ffi-interop.md)

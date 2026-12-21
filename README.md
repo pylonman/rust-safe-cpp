@@ -13,7 +13,9 @@ library assertions, sanitizers, clang-tidy and cppcheck, value semantics and the
 | `references/toolchain-meson.md` | GCC flags, Meson setup, sanitizers, static analysis, fuzzing |
 | `references/patterns-cpp26.md` | Safe C++26 idioms: ownership, lifetimes, factories, variants |
 | `references/ffi-interop.md` | Confining raw pointers to thin C/C++ library wrappers |
-| `scripts/verify.sh` | The verification gate: ASan/UBSan build and tests, clang-tidy, cppcheck, optional TSan, and an audit for forbidden tokens |
+| `scripts/verify.sh` | The verification gate: an audit for forbidden tokens, ASan/UBSan build and tests, clang-tidy, cppcheck, and optional TSan |
+| `scripts/audit.awk` | The forbidden-token audit, run by `verify.sh` |
+| `tests/` | Tests for the audit, the docs and the gate, with an example project |
 
 ## Installing
 
@@ -48,4 +50,23 @@ It checks the code under `src/` and `include/`. cppcheck fails on every finding,
 included; a project that deliberately declines some advice lists those IDs, one per line, in a
 `.cppcheck-suppressions` file at its root.
 
-It needs GCC, Meson, Ninja, Python 3 (which Meson needs anyway), clang-tidy and cppcheck.
+It needs Linux with Bash 4 or newer, GCC 14, Meson 1.3, clang-tidy 19 (or newer versions of
+these), Ninja, Python 3 (which Meson needs anyway) and cppcheck. `CXX` and `CLANG_TIDY` choose
+differently named tools:
+
+```bash
+CXX=g++-14 CLANG_TIDY=clang-tidy-19 bash ~/.claude/skills/rust-safe-cpp/scripts/verify.sh
+```
+
+Older clang-tidy versions are refused, because they ignore the recommended `.clang-tidy` without
+failing.
+
+## Testing the skill itself
+
+```bash
+bash tests/run.sh
+```
+
+This tests the audit, checks that the templates and code in `references/` match
+`tests/example-project`, and runs the whole gate on that project. When you change a code block in
+the references, change the example project too. CI runs the same script.

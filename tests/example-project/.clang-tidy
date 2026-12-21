@@ -1,0 +1,23 @@
+---
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  misc-*,
+  -misc-non-private-member-variables-in-classes,
+  modernize-*,
+  -modernize-use-trailing-return-type,
+  performance-*,
+  readability-*,
+  -readability-magic-numbers,
+  -readability-identifier-length
+WarningsAsErrors: '*'
+# Header paths reach clang-tidy as Meson's include paths give them ("../src/x.hpp" or
+# absolute), so match the directory anywhere in the path, and leave out wrapped subprojects.
+HeaderFilterRegex: '(^|/)(include|src)/'
+ExcludeHeaderFilterRegex: '(^|/)subprojects/'

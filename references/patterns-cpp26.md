@@ -3,6 +3,19 @@
 Concrete C++26 patterns that replicate Rust's safety guarantees while keeping
 code idiomatic and zero-overhead.
 
+## Library Features to Check First
+
+Some C++26 library features need a recent libstdc++. Unless the project already
+uses them, check the feature-test macro (`#include <version>`) before relying on
+them, and use the fallback otherwise:
+
+| Feature | Available when | Fallback |
+| :--- | :--- | :--- |
+| `std::optional<T&>` | `__cpp_lib_optional >= 202506L` | `std::optional<std::reference_wrapper<T>>` |
+| `std::inplace_vector` | `__cpp_lib_inplace_vector` is defined | `std::vector` with `reserve()`, or `std::array` and a count |
+| `std::saturating_add`, `std::saturating_cast`, ... | `__cpp_lib_saturation_arithmetic >= 202603L` | The names before the rename: `std::add_sat`, `std::saturate_cast`, ... |
+| `= delete("reason")` | GCC 15 | `= delete;` and a comment |
+
 ## 1. Result-Pattern Construction (`std::expected` + No Zombie Objects)
 
 Never expose a throwing constructor or a two-phase `init()` method that leaves
@@ -10,11 +23,16 @@ objects in a half-constructed state. Gate construction behind a private
 constructor (or private passkey tag) and validate invariants in a `create()`
 factory returning `std::expected<T, Error>`.
 
+A factory that allocates, like this one, is **not** `noexcept`: running out of
+memory is not one of its `Error` values, and `std::bad_alloc` thrown inside a
+`noexcept` function terminates the program.
+
 ```cpp
 #include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
 
 enum class ConfigError : std::uint8_t {
   EmptyHost,
@@ -77,14 +95,14 @@ struct Document {
 ```
 
 Only implement special member functions inside a **dedicated low-level handle
-class** that owns a single raw OS/C resource, and make it **move-only** (using
-C++26 `= delete("reason")` for clear diagnostics):
+class** that owns a single raw OS/C resource, and make it **move-only** (with
+GCC 15 or newer, C++26 `= delete("reason")` gives clearer diagnostics):
 
 ```cpp
 class FileDescriptor final {
 public:
-  FileDescriptor(const FileDescriptor&) = delete("FileDescriptor has unique ownership");
-  auto operator=(const FileDescriptor&) -> FileDescriptor& = delete("FileDescriptor has unique ownership");
+  FileDescriptor(const FileDescriptor&) = delete;  // unique ownership
+  auto operator=(const FileDescriptor&) -> FileDescriptor& = delete;
 
   FileDescriptor(FileDescriptor&& other) noexcept
       : fd_{std::exchange(other.fd_, -1)} {}
@@ -148,15 +166,18 @@ and static analysis:
 - **Affine Move Discipline**: Once `std::move(x)` is executed, treat `x` as
   consumed/dead. Never read `x` again (enforced by `bugprone-use-after-move`).
   Sink parameters that will be stored should be passed by value and moved into
-  place (`explicit Foo(std::string name) : name_{std::move(name)} {}`).
+  place (`explicit Foo(std::string name) : name_{std::move(name)} {}`). Leave such
+  parameters non-`const`: moving from a `const` object silently copies it.
 
 ## 4. Immutability, Initialization & Compile-Time First
 
-- Mark locals, parameters, and methods `const` by default.
+- Mark locals, reference parameters, and methods `const` by default. Leave
+  by-value sink parameters, and locals that are later moved from or returned,
+  non-`const`: moving from a `const` object silently copies it.
 - Always initialize variables at declaration (`std::size_t count{};`,
   `std::array<std::byte, 64> buf{};`). Pair with GCC's
-  `-ftrivial-auto-var-init=pattern` (debug) / `=zero` (release) to eliminate
-  uninitialized stack reads.
+  `-ftrivial-auto-var-init=pattern` (debug) / `=zero` (release), so that a missed
+  one reads a predictable value.
 - Use immediately invoked lambdas (IILE) to initialize complex `const` locals
   without leaving them mutable:
 
@@ -198,6 +219,8 @@ Replace inheritance hierarchies and untagged `union`s with `std::variant` and an
 `match`):
 
 ```cpp
+#include <cstdint>
+#include <string_view>
 #include <variant>
 
 template <class... Ts>
@@ -211,7 +234,8 @@ struct Connecting {};
 
 using LinkState = std::variant<Connecting, Connected, Disconnected>;
 
-[[nodiscard]] constexpr auto describe(const LinkState& state) noexcept -> std::string_view {
+// Not noexcept: std::visit throws if an assignment that threw left the variant valueless.
+[[nodiscard]] constexpr auto describe(const LinkState& state) -> std::string_view {
   return std::visit(
       overloaded{
           [](const Connecting&) noexcept -> std::string_view { return "connecting"; },
@@ -226,15 +250,37 @@ using LinkState = std::variant<Connecting, Connected, Disconnected>;
 
 For closed `enum class` types, omit catch-all `default:` branches so GCC with
 `-Wswitch-enum -Werror` fails the build whenever a new enumerator is added and
-unhandled:
+unhandled. After the `switch`, call `std::abort()`, never `std::unreachable()`: an
+enum can hold a value that is none of its enumerators, and `std::unreachable()`
+makes that undefined behavior:
 
 ```cpp
+#include <cstdlib>
+
 [[nodiscard]] constexpr auto to_string(ConfigError err) noexcept -> std::string_view {
   switch (err) {
     case ConfigError::EmptyHost: return "empty host";
     case ConfigError::InvalidPort: return "invalid port";
   }
-  std::unreachable();
+  std::abort();  // Not an enumerator: stop, rather than run into undefined behavior.
+}
+```
+
+Convert an integer from outside (a file, the network, a C API) to an enum only
+through a checked function, never a bare `static_cast`. This `switch` is over an
+integer, so it needs its `default:`:
+
+```cpp
+#include <optional>
+#include <utility>
+
+[[nodiscard]] constexpr auto to_config_error(std::uint8_t raw) noexcept
+    -> std::optional<ConfigError> {
+  switch (raw) {
+    case std::to_underlying(ConfigError::EmptyHost): return ConfigError::EmptyHost;
+    case std::to_underlying(ConfigError::InvalidPort): return ConfigError::InvalidPort;
+    default: return std::nullopt;
+  }
 }
 ```
 
@@ -264,18 +310,28 @@ If dynamic plugin/runtime dispatch is truly required:
 Project code must not `throw`, and functions that cannot fail via STL
 allocation should be marked `noexcept`. When calling a throwing STL or
 third-party function at a boundary, translate exceptions immediately into
-`std::expected`:
+`std::expected`. The function isn't `noexcept`, since copying the message can
+itself run out of memory:
 
 ```cpp
+#include <concepts>
 #include <exception>
 #include <expected>
+#include <functional>
 #include <string>
+#include <type_traits>
+#include <utility>
 
-template <typename Fn>
-[[nodiscard]] auto catch_to_expected(Fn&& fn) noexcept
+template <std::invocable Fn>
+[[nodiscard]] auto catch_to_expected(Fn&& fn)
     -> std::expected<std::invoke_result_t<Fn>, std::string> {
   try {
-    return std::forward<Fn>(fn)();
+    if constexpr (std::is_void_v<std::invoke_result_t<Fn>>) {
+      std::invoke(std::forward<Fn>(fn));
+      return {};
+    } else {
+      return std::invoke(std::forward<Fn>(fn));
+    }
   } catch (const std::exception& ex) {
     return std::unexpected{std::string{ex.what()}};
   } catch (...) {
@@ -291,31 +347,46 @@ template <typename Fn>
   `join()`).
 - Never put a `std::mutex` as a sibling field next to unprotected data. Bundle
   the mutex and its data into an owning wrapper (analogous to Rust's `Mutex<T>`)
-  so accessing the value without holding the lock is a compile error:
+  so accessing the value without holding the lock is a compile error. The
+  `static_assert` stops a callback from returning a pointer or view that would
+  outlive the lock. It can't see one stored in a captured variable or wrapped in
+  another type, so never let the reference escape the callback either way:
 
 ```cpp
+#include <concepts>
+#include <functional>
 #include <mutex>
+#include <ranges>
+#include <type_traits>
 #include <utility>
 
+template <typename R>
+concept escapes_borrow = std::is_reference_v<R> || std::is_pointer_v<std::remove_cvref_t<R>> ||
+                         std::ranges::view<std::remove_cvref_t<R>>;
+
+// Rule of Zero: the mutex already makes it neither copyable nor movable.
 template <typename T>
 class Guarded final {
 public:
+  // Parentheses, not braces: Guarded<std::vector<int>>(3, 7) holds three 7s, like make_unique.
   template <typename... Args>
-  explicit Guarded(Args&&... args) : value_{std::forward<Args>(args)...} {}
+    requires std::constructible_from<T, Args...>
+  explicit Guarded(Args&&... args) : value_(std::forward<Args>(args)...) {}
 
-  Guarded(const Guarded&) = delete("Guarded is not copyable");
-  auto operator=(const Guarded&) -> Guarded& = delete("Guarded is not copyable");
-
-  template <typename Fn>
+  template <std::invocable<T&> Fn>
   auto with_lock(Fn&& fn) {
-    std::scoped_lock lock{mutex_};
-    return std::forward<Fn>(fn)(value_);
+    static_assert(!escapes_borrow<std::invoke_result_t<Fn, T&>>,
+                  "with_lock must not return a pointer, reference or view into the guarded value");
+    const std::scoped_lock lock{mutex_};
+    return std::invoke(std::forward<Fn>(fn), value_);
   }
 
-  template <typename Fn>
+  template <std::invocable<const T&> Fn>
   auto with_lock(Fn&& fn) const {
-    std::scoped_lock lock{mutex_};
-    return std::forward<Fn>(fn)(value_);
+    static_assert(!escapes_borrow<std::invoke_result_t<Fn, const T&>>,
+                  "with_lock must not return a pointer, reference or view into the guarded value");
+    const std::scoped_lock lock{mutex_};
+    return std::invoke(std::forward<Fn>(fn), value_);
   }
 
 private:
@@ -331,17 +402,25 @@ private:
 Signed integer overflow is undefined behavior in C++, and implicit narrowing or
 signed/unsigned mismatches cause silent truncation bugs. When computing sizes,
 offsets, or untrusted counts, use C++26 `<numeric>` saturation operations and
-`<utility>` safe comparisons:
+`<utility>` safe comparisons. These functions were renamed late in C++26
+(`std::mul_sat` became `std::saturating_mul`), so older libraries have only the
+old names:
 
 ```cpp
 #include <cstdint>
+#include <expected>
 #include <numeric>
 #include <utility>
+#include <version>
 
 [[nodiscard]] constexpr auto safe_total_bytes(std::uint32_t count,
                                               std::uint32_t stride) noexcept
     -> std::uint32_t {
-  return std::mul_sat(count, stride);
+#if __cpp_lib_saturation_arithmetic >= 202603L
+  return std::saturating_mul(count, stride);
+#else
+  return std::mul_sat(count, stride);  // the name before the C++26 rename (P4052)
+#endif
 }
 
 [[nodiscard]] constexpr auto to_port(int raw_port) noexcept
@@ -353,8 +432,10 @@ offsets, or untrusted counts, use C++26 `<numeric>` saturation operations and
 }
 ```
 
-Also prefer `std::add_sat`, `std::sub_sat`, `std::div_sat`,
-`std::saturate_cast<To>(x)`, and `std::cmp_less` / `std::cmp_equal` over raw
+A saturated size is bounded but wrong, so reject it where the exact value matters.
+
+Also prefer `std::saturating_add`, `std::saturating_sub`, `std::saturating_div`,
+`std::saturating_cast<To>(x)`, and `std::cmp_less` / `std::cmp_equal` over raw
 casts or ad-hoc overflow checks.
 
 ### Type-Safe Formatting & Output (`<print>` / `<format>`)
@@ -379,6 +460,7 @@ binary data. Copy exact byte slices via `std::as_bytes` / `std::as_writable_byte
 and convert trivially copyable values with `std::bit_cast`:
 
 ```cpp
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -392,13 +474,12 @@ and convert trivially copyable values with `std::bit_cast`:
     return std::unexpected{ParseError::Truncated};
   }
   std::array<std::byte, sizeof(std::uint32_t)> raw{};
-  for (std::size_t i = 0; i < raw.size(); ++i) {
-    raw[i] = bytes[i];
-  }
+  std::ranges::copy(bytes.first<sizeof(std::uint32_t)>(), raw.begin());
   const auto val = std::bit_cast<std::uint32_t>(raw);
   if constexpr (std::endian::native == std::endian::big) {
     return std::byteswap(val);
+  } else {
+    return val;
   }
-  return val;
 }
 ```
